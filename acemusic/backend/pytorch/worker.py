@@ -130,6 +130,20 @@ def serve(args):
         with model_load("Audio decoder", args.decoder):
             decoder = AceMusicFlashAudioDecoder(args.decoder, device=device)
             synchronize()
+    if is_gpu_type(device.type):
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        log.info(
+            "audio models loaded: gdn={}, conv={}, encoder_bits={}, dit_quant={}, dit_compiled={}, allocated={:.1f} MiB",
+            dit.gdn_backend,
+            dit.conv_backend,
+            dit.encoder_bits,
+            dit.dit_quant,
+            dit.compiled,
+            torch.cuda.memory_allocated(device) / 2**20,
+        )
     if low_vram:
         dit, decoder = take_turns(dit, decoder, device)
 

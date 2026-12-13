@@ -3,11 +3,13 @@
 import argparse
 import asyncio
 from contextlib import closing
-import importlib.util
 from functools import partial
+import gc
+import importlib.util
 import os
 from pathlib import Path
-from threading import Lock, Thread
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
 from time import perf_counter, sleep
 from uuid import uuid4
 
@@ -155,6 +157,173 @@ def configure_architecture(config, *, architecture, injection_path, vocab_split_
     return config
 
 
+def _default_async_mp() -> bool:
+    """Whether vLLM should run ``AsyncLLM`` (separate ``EngineCore`` subprocess) by default.
+
+    On Windows ``AsyncLLM`` spawns a second Python process that reloads ``torch`` and ``vllm``,
+    wasting over 2 GiB of committed memory while ``LLM`` runs ``InprocClient`` in-process.
+    ``ACEMUSIC_VLLM_MULTIPROC=1`` forces ``AsyncLLM``; ``ACEMUSIC_VLLM_INPROC=1`` forces in-process.
+    """
+    if os.environ.get("ACEMUSIC_VLLM_INPROC") == "1":
+        return False
+    if os.environ.get("ACEMUSIC_VLLM_MULTIPROC") == "1":
+        return True
+    return os.name != "nt"
+
+
+class _InprocEngineLoop:
+    """Single-thread batched driver for an in-process vLLM ``LLMEngine`` (Windows ``InprocClient``).
+
+    ``build_engine`` (when provided) runs on this worker thread before the step loop starts so
+    PyTorch's thread-local CUDA stream during ``LLM(...)`` warmup and CUDA-graph capture is the
+    exact same thread-local stream that executes ``engine.step()``.
+    """
+
+    def __init__(self, engine, controls, add_paused, *, build_engine=None):
+        self.engine = engine
+        self.llm = None
+        self.controls = controls
+        self.add_paused = add_paused
+        self._build_engine = build_engine
+        self._init_error = None
+        self._ready = Event()
+        self._commands = Queue()
+        self._wake = Event()
+        self._queues = {}
+        self._lock = Lock()
+        self._stopped = False
+        self._thread = Thread(target=self._run, name="vllm-inproc", daemon=True)
+        self._thread.start()
+        self._ready.wait()
+        if self._init_error is not None:
+            raise self._init_error
+
+    def submit(self, request_id: str, prompt, sampling) -> Queue:
+        out = Queue()
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("vLLM engine is closed")
+            self._queues[request_id] = out
+        self._commands.put(("add", request_id, prompt, sampling))
+        self._wake.set()
+        return out
+
+    def abort(self, request_id: str, *, need_engine_abort: bool = True) -> None:
+        with self._lock:
+            self._queues.pop(request_id, None)
+            if self._stopped or not need_engine_abort:
+                return
+        self._commands.put(("abort", request_id))
+        self._wake.set()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            queues = list(self._queues.values())
+            self._queues.clear()
+        for queue in queues:
+            queue.put(None)
+        self._commands.put(("stop",))
+        self._wake.set()
+        self._thread.join(timeout=5)
+
+    def _drain_commands(self) -> bool:
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except Empty:
+                return True
+            kind = command[0]
+            if kind == "stop":
+                return False
+            if kind == "add":
+                _, request_id, prompt, sampling = command
+                with self._lock:
+                    alive = request_id in self._queues
+                if alive:
+                    try:
+                        self.engine.add_request(request_id, prompt, sampling)
+                    except Exception as error:
+                        with self._lock:
+                            queue = self._queues.pop(request_id, None)
+                        if queue is not None:
+                            queue.put(error)
+            elif kind == "abort":
+                _, request_id = command
+                try:
+                    self.engine.abort_request([request_id])
+                except Exception:
+                    pass
+
+    def _run(self) -> None:
+        if self._build_engine is not None:
+            try:
+                self.llm, self.engine = self._build_engine()
+            except BaseException as error:
+                self._init_error = error
+                self._ready.set()
+                return
+            finally:
+                self._build_engine = None
+        self._ready.set()
+        while True:
+            self._wake.clear()
+            if not self._drain_commands():
+                self._teardown_on_thread()
+                return
+            if self.controls.hold.is_set() and self.engine.has_unfinished_requests():
+                began = perf_counter()
+                while self.controls.hold.is_set() and perf_counter() - began < PAUSE_LIMIT_SECONDS:
+                    if not self._commands.empty() and not self._drain_commands():
+                        self._teardown_on_thread()
+                        return
+                    sleep(0.005)
+                self.add_paused(perf_counter() - began)
+                continue
+            if not self.engine.has_unfinished_requests():
+                self._wake.wait(timeout=0.5)
+                continue
+            try:
+                step_outputs = self.engine.step()
+            except Exception as error:
+                with self._lock:
+                    queues = list(self._queues.values())
+                    self._queues.clear()
+                for queue in queues:
+                    queue.put(error)
+                continue
+            for request_output in step_outputs:
+                with self._lock:
+                    if request_output.finished:
+                        queue = self._queues.pop(request_output.request_id, None)
+                    else:
+                        queue = self._queues.get(request_output.request_id)
+                if queue is not None:
+                    queue.put(request_output)
+                    if request_output.finished:
+                        queue.put(None)
+
+    def _teardown_on_thread(self) -> None:
+        engine_core = getattr(self.engine, "engine_core", None)
+        if engine_core is not None and hasattr(engine_core, "shutdown"):
+            try:
+                engine_core.shutdown()
+            except Exception:
+                pass
+        self.engine = None
+        self.llm = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
 class AceMusicFlashLoopLM(LMStages):
     """Use the release's shared plan → ABC → music-token session protocol with a native vLLM engine.
 
@@ -173,7 +342,7 @@ class AceMusicFlashLoopLM(LMStages):
         *,
         drafter=None,
         apc=False,
-        async_stream=True,
+        async_stream=None,
         enforce_eager=False,
         kv_cache_memory_bytes=None,
         gpu_memory_utilization=None,
@@ -306,8 +475,11 @@ class AceMusicFlashLoopLM(LMStages):
             # requests must not share a batch with another stage's.
             self.max_batch = 1
         self.loop = None
+        self.inproc = None
+        self.llm = None
         self.holding = Lock()
-        if async_stream:
+        use_async = _default_async_mp() if async_stream is None else bool(async_stream)
+        if use_async:
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -317,15 +489,39 @@ class AceMusicFlashLoopLM(LMStages):
             self.start_loop()
             self.engine = self.call(start())
         else:
-            self.llm = LLM(**options)
-            self.engine = self.llm.llm_engine
-            self.max_batch = 1
+            import torch
+
+            def build_on_worker_thread():
+                llm = LLM(**options)
+                # vLLM skips freeing temporary 16k-token profile_run blocks when
+                # kv_cache_memory_bytes is explicit; release unused cached segments immediately.
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                return llm, llm.llm_engine
+
+            self.inproc = _InprocEngineLoop(
+                None,
+                self.controls,
+                self._add_paused,
+                build_engine=build_on_worker_thread,
+            )
+            self.llm = self.inproc.llm
+            self.engine = self.inproc.engine
 
     def start_loop(self):
         """Run the engine's event loop on a thread of its own, shared by every job's thread."""
         self.loop = asyncio.new_event_loop()
         self.loop_thread = Thread(target=self.loop.run_forever, name="vllm-loop", daemon=True)
         self.loop_thread.start()
+
+    def _add_paused(self, seconds: float) -> None:
+        with self.holding:
+            self.paused_seconds += seconds
+
+    def start_inproc_loop(self):
+        """Run the single-process ``LLMEngine`` step driver on its own background thread."""
+        self.inproc = _InprocEngineLoop(self.engine, self.controls, self._add_paused)
 
     def call(self, awaitable):
         """Await on the engine's loop from a job's thread and return the result."""
@@ -356,7 +552,7 @@ class AceMusicFlashLoopLM(LMStages):
 
     def outputs(self, request_id, prompt, sampling, cancel):
         """Read native vLLM outputs, with one shared stage protocol for both engines."""
-        if self.loop is not None:
+        if getattr(self, "loop", None) is not None:
             iterator = self.engine.generate(prompt, sampling, request_id)
             try:
                 while True:
@@ -371,6 +567,27 @@ class AceMusicFlashLoopLM(LMStages):
             finally:
                 self.call(iterator.aclose())
                 self.call(self.engine.abort(request_id))
+        elif getattr(self, "inproc", None) is not None:
+            queue = self.inproc.submit(request_id, prompt, sampling)
+            finished = False
+            try:
+                while True:
+                    if cancel.exists():
+                        raise Paused
+                    try:
+                        item = queue.get(timeout=0.05)
+                    except Empty:
+                        continue
+                    if item is None:
+                        finished = True
+                        return
+                    if isinstance(item, BaseException):
+                        raise item
+                    if getattr(item, "finished", False):
+                        finished = True
+                    yield item
+            finally:
+                self.inproc.abort(request_id, need_engine_abort=not finished)
         else:
             self.engine.add_request(request_id, prompt, sampling)
             try:
@@ -380,7 +597,7 @@ class AceMusicFlashLoopLM(LMStages):
                     yield from self.engine.step()
             finally:
                 if self.engine.has_unfinished_requests():
-                    self.engine.abort_request(request_id)
+                    self.engine.abort_request([request_id])
 
     def sample(self, state: dict, *, seed: int, limit: int, cancel, emit):
         """Emit new IDs as soon as vLLM reports them and abort only this request."""
@@ -434,8 +651,8 @@ class AceMusicFlashLoopLM(LMStages):
         raise RuntimeError("vLLM finished without a terminal output")
 
     def close(self):
-        """Stop the engine's worker processes and its event loop."""
-        if self.loop is not None:
+        """Stop the engine's worker processes or in-process loop and release GPU memory."""
+        if getattr(self, "loop", None) is not None:
 
             async def shutdown():
                 self.engine.shutdown()
@@ -445,6 +662,11 @@ class AceMusicFlashLoopLM(LMStages):
             self.loop_thread.join(timeout=5)
             if not self.loop.is_running():
                 self.loop.close()
+        elif getattr(self, "inproc", None) is not None:
+            self.inproc.close()
+            self.engine = None
+            self.llm = None
+            gc.collect()
         self._draft_checkpoint.close()
 
     def sampling_params(self, stage, seed, remaining, *, history=0):

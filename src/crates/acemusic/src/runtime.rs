@@ -96,14 +96,37 @@ pub fn ready_python() -> Option<PathBuf> {
 pub fn checkout_python() -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?;
     let checkout = cwd.ancestors().find(|p| p.join("acemusic").is_dir())?;
-    for variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
-        if let Some(prefix) = env::var_os(variable)
-            && let Some(python) = environment_python(Path::new(&prefix))
-        {
-            return Some(python);
-        }
+    checkout_python_at(
+        checkout,
+        env::var_os("VIRTUAL_ENV").as_deref().map(Path::new),
+        env::var_os("CONDA_PREFIX").as_deref().map(Path::new),
+        env::var("CONDA_DEFAULT_ENV").ok().as_deref(),
+    )
+}
+
+fn checkout_python_at(
+    checkout: &Path,
+    virtual_env: Option<&Path>,
+    conda_prefix: Option<&Path>,
+    conda_default_env: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(prefix) = virtual_env
+        && let Some(python) = environment_python(prefix)
+    {
+        return Some(python);
     }
-    environment_python(&checkout.join(".venv"))
+    // An unactivated shell often leaves Conda's `base` environment on CONDA_PREFIX; do not
+    // let `base` shadow a `.venv` created directly inside the source checkout.
+    let local_venv = environment_python(&checkout.join(".venv"));
+    if local_venv.is_some() && conda_default_env == Some("base") {
+        return local_venv;
+    }
+    if let Some(prefix) = conda_prefix
+        && let Some(python) = environment_python(prefix)
+    {
+        return Some(python);
+    }
+    local_venv
 }
 
 /// Keep explicit developer interpreter choices and source checkouts. Native
@@ -290,8 +313,8 @@ fn find_uv(root: &Path, progress: &mut impl FnMut(&str)) -> Result<PathBuf> {
 fn extras(os: &str, arch: &str) -> Result<Vec<&'static str>> {
     match (os, arch) {
         ("macos", "aarch64") => Ok(vec!["mlx"]),
-        ("windows", "x86_64") => Ok(vec!["vllm"]),
-        ("linux", "x86_64") => Ok(vec!["pytorch", "vllm"]),
+        ("windows", "x86_64") => Ok(vec!["pytorch", "encoder-quant", "vllm"]),
+        ("linux", "x86_64") => Ok(vec!["pytorch", "encoder-quant", "vllm"]),
         _ => bail!(
             "Automatic setup supports Apple silicon and Windows/Linux x64 with NVIDIA GPUs. For another backend, prepare its environment and set ACEMUSIC_PYTHON."
         ),
@@ -638,9 +661,39 @@ mod tests {
     #[test]
     fn platform_dependencies_preserve_existing_backend_choices() {
         assert_eq!(extras("macos", "aarch64").unwrap(), ["mlx"]);
-        assert_eq!(extras("windows", "x86_64").unwrap(), ["vllm"]);
-        assert_eq!(extras("linux", "x86_64").unwrap(), ["pytorch", "vllm"]);
+        assert_eq!(
+            extras("windows", "x86_64").unwrap(),
+            ["pytorch", "encoder-quant", "vllm"]
+        );
+        assert_eq!(
+            extras("linux", "x86_64").unwrap(),
+            ["pytorch", "encoder-quant", "vllm"]
+        );
         assert!(extras("macos", "x86_64").is_err());
+    }
+
+    #[test]
+    fn checkout_venv_beats_idle_conda_base_but_respects_named_environments() {
+        let root = env::temp_dir().join(format!("acemusic-checkout-{}", uuid::Uuid::new_v4()));
+        let venv_py = interpreter(&root.join(".venv"));
+        let conda_py = root.join("miniconda").join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "bin/python"
+        });
+        fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+        fs::create_dir_all(conda_py.parent().unwrap()).unwrap();
+        fs::write(&venv_py, b"").unwrap();
+        fs::write(&conda_py, b"").unwrap();
+        assert_eq!(
+            checkout_python_at(&root, None, Some(&root.join("miniconda")), Some("base")),
+            Some(venv_py)
+        );
+        assert_eq!(
+            checkout_python_at(&root, None, Some(&root.join("miniconda")), Some("acemusic")),
+            Some(conda_py)
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

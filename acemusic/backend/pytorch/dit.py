@@ -1,6 +1,7 @@
 """Run the DiT with the release weights and its flow sampler."""
 
 from collections import OrderedDict
+import gc
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from ...host.accelerator import is_gpu_type
 from ...host.logging_setup import get_logger
 from ...timeline import WINDOW_FRAMES
 from . import compiled
+from . import dit_quant
 from . import encoder_quant
 from .compiled import Compiled
 from .dit_model import FlowText2Music
@@ -100,6 +102,7 @@ class AceMusicFlashDiT:
         # keeps ``mlp.down_proj`` wide), the token tables never quantized and always on the
         # host (encoder_quant.py).
         encoder_bits = encoder_quant.requested_bits() if encoder_quant.available() else 0
+        self.encoder_bits = 0 if self.low_vram else encoder_bits
         for name, prefix in (("prompt", "prompt_encoder"), ("lyric", "lyrics_encoder")):
             # Low-VRAM mode: the encoders (2.8 GiB) run once per song. Their host copy is the
             # read-only file mapping itself, so they take no anonymous RAM. On this 16 GB
@@ -131,6 +134,11 @@ class AceMusicFlashDiT:
             config["tower"],
             bidirectional=True,
         )
+        dit_scheme = "none" if self.low_vram else dit_quant.requested_scheme()
+        dit_replaced = dit_quant.quantize(backbone, dit_scheme) if dit_scheme != "none" else 0
+        self.dit_quant = dit_scheme if dit_replaced else "none"
+        if dit_replaced:
+            log.info("DiT backbone: {} Linear layers quantized with {}", dit_replaced, self.dit_quant)
         # The empty-text embeddings serve guidance; generation here runs at guidance scale one.
         for key in ("prompt_null_emb", "lyrics_null_emb"):
             tensors.pop(key)
@@ -141,10 +149,15 @@ class AceMusicFlashDiT:
         model.load_state_dict(state, strict=True, assign=True)
         model.transformer = backbone
         self.model = model.to(self.device).eval().requires_grad_(False)
+        del tensors, state
+        gc.collect()
+        if is_gpu_type(self.device.type):
+            torch.cuda.empty_cache()
         # TorchInductor only with ACEMUSIC_COMPILE=1 (compiled.py): the audio decoder
         # compiles by default, but prompt, lyrics and window lengths differ from song to
         # song, so here each new sequence length would cost a compile of its own.
         self.forward = Compiled(self.model, "DiT", dynamic=True) if compiled.enabled(self.device) else self.model
+        self.compiled = isinstance(self.forward, Compiled)
 
     def _park(self, name, device):
         """Move one text encoder between the GPU and host memory (low-VRAM mode)."""
@@ -357,7 +370,7 @@ class AceMusicFlashDiT:
             blend = torch.linspace(0, 1, redo, device=device)[:, None]
             result[locked : len(reference)] = torch.lerp(reference[locked:], result[locked : len(reference)], blend)
         self._sync()
-        return result, {
+        metrics = {
             "frames": frames,
             "model_frames": padded,
             "steps": steps,
@@ -368,7 +381,14 @@ class AceMusicFlashDiT:
             "seconds": perf_counter() - started,
             "gdn_backend": self.gdn_backend,
             "conv_backend": self.conv_backend,
+            "encoder_bits": self.encoder_bits,
+            "dit_quant": self.dit_quant,
+            "dit_compiled": bool(self.compiled and getattr(self.forward, "fast", None) is not None),
             "shift": shift,
             "guidance": "none",
             "cfg_scale": scale,
         }
+        if is_gpu_type(device.type):
+            metrics["peak_allocated_mib"] = round(torch.cuda.max_memory_allocated(device) / 2**20, 1)
+            metrics["peak_reserved_mib"] = round(torch.cuda.max_memory_reserved(device) / 2**20, 1)
+        return result, metrics

@@ -65,8 +65,8 @@ class BudgetTest(unittest.TestCase):
 
     def test_a_16_gib_card_leaves_room_for_the_audio_models(self):
         kv_cache, share = budget(16304 * MIB)
-        self.assertEqual(kv_cache, 2 * GIB)
-        self.assertEqual(share, 0.5)
+        self.assertEqual(kv_cache, GIB)
+        self.assertEqual(share, 0.45)
 
     def test_the_profile_sizes_vllm_to_a_16_gib_card(self):
         """Whatever the executor was started with: nothing, or the old 12 GiB default."""
@@ -75,17 +75,17 @@ class BudgetTest(unittest.TestCase):
             models(root)
             for given in (None, 12 * GIB):
                 config, env, metadata = configuration(launch(root, kv_cache=given), vllm_device(16304), "pytorch", 16)
-                self.assertEqual(config.kv_cache_memory_bytes, 2 * GIB)
-                self.assertEqual(config.gpu_memory_utilization, 0.5)
+                self.assertEqual(config.kv_cache_memory_bytes, GIB)
+                self.assertEqual(config.gpu_memory_utilization, 0.45)
                 self.assertNotIn("ACEMUSIC_LOW_VRAM", env)
-                self.assertEqual(metadata["kv_cache_bytes"], 2 * GIB)
+                self.assertEqual(metadata["kv_cache_bytes"], GIB)
 
     def test_the_profile_keeps_a_smaller_budget_it_was_given(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             models(root)
-            config, _, _ = configuration(launch(root, kv_cache=GIB, share=0.4), vllm_device(16304), "pytorch", 16)
-            self.assertEqual(config.kv_cache_memory_bytes, GIB)
+            config, _, _ = configuration(launch(root, kv_cache=512 * MIB, share=0.4), vllm_device(16304), "pytorch", 16)
+            self.assertEqual(config.kv_cache_memory_bytes, 512 * MIB)
             self.assertEqual(config.gpu_memory_utilization, 0.4)
 
     def test_a_worker_command_without_budgets_leaves_them_to_the_worker(self):

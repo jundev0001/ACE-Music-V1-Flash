@@ -42,13 +42,48 @@ def load_kernels(device):
     list Transformers checks before dispatching to them. A device without a fused kernel
     (the CPU, Metal) keeps the reference recurrence.
 
-    On MUSA the GDN is additionally capped to a chunk size fla computes correctly
-    (:func:`cap_gdn_chunk_size`).
+    On CUDA without the compiled ``causal_conv1d`` extension (for example Windows x64),
+    ``flash-linear-attention``'s Triton ``causal_conv1d`` replaces the slow PyTorch
+    depthwise-conv fallback. On MUSA the GDN is additionally capped to a chunk size fla
+    computes correctly (:func:`cap_gdn_chunk_size`).
     """
     if is_gpu_type(device.type):
+        install_fla_causal_conv1d(device)
         cap_gdn_chunk_size(device)
         return qwen.causal_conv1d_fn, getattr(qwen, "chunk_gated_delta_rule", None) or qwen.torch_chunk_gated_delta_rule
     return None, qwen.torch_chunk_gated_delta_rule
+
+
+_fla_conv_installed = False
+
+
+def install_fla_causal_conv1d(device):
+    """Install ``fla``'s Triton ``causal_conv1d`` when the C++ ``causal_conv1d`` package is absent."""
+    global _fla_conv_installed
+    if _fla_conv_installed or device.type != "cuda" or find_spec("causal_conv1d") is not None:
+        return False
+    try:
+        from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
+    except Exception:
+        return False
+    original = qwen.causal_conv1d_fn
+
+    def fla_triton_causal_conv1d(hidden_states, weight, bias=None, activation=None, **kwargs):
+        if not getattr(hidden_states, "is_cuda", False):
+            return original(hidden_states, weight, bias=bias, activation=activation, **kwargs)
+        out, _ = fla_causal_conv1d(
+            hidden_states.transpose(1, 2).contiguous(),
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            backend="triton",
+        )
+        return out.transpose(1, 2)
+
+    fla_triton_causal_conv1d.__module__ = "fla.modules.convolution"
+    qwen.causal_conv1d_fn = fla_triton_causal_conv1d
+    _fla_conv_installed = True
+    return True
 
 
 #: The chunk size fla's GDN computes correctly on Moore Threads GPUs.

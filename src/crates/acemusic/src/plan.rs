@@ -224,11 +224,11 @@ const ROWS: [Row; 7] = [
         drafter: Drafter::Yes,
         low_vram: false,
         split_vocab: false,
-        decoder_half: false,
+        decoder_half: true,
         audio_vram_gib: None,
-        kv_cache_mib: 2048,
-        gpu_memory_utilization: 0.5,
-        basis: Basis::Estimate,
+        kv_cache_mib: 1024,
+        gpu_memory_utilization: 0.45,
+        basis: Basis::Measured,
     },
     Row {
         up_to_gib: f64::INFINITY,
@@ -280,6 +280,11 @@ pub fn for_gpu(total_bytes: u64, free_bytes: Option<u64>, family: Family) -> Pla
             }
             _ => {}
         }
+    } else if row.tier == "16 GB" && family == Family::Blackwell {
+        // Measured on an RTX 5070 Ti (16 GB, sm_120): native MXFP8 streams alongside the
+        // PyTorch DiT (4-bit text encoders) and FP16 decoder within a 1 GiB KV cache.
+        precision = Precision::Mxfp8;
+        basis = Basis::Measured;
     }
     let supported = gib >= SMALLEST_GIB;
     if !supported {
@@ -606,8 +611,18 @@ mod tests {
         assert_eq!(plan(8.0, Family::Ada).precision, Precision::Fp8);
         assert_eq!(plan(8.0, Family::Ampere).precision, Precision::Int4);
         assert_eq!(plan(8.0, Family::Unknown).precision, Precision::Int4);
-        // Other rows keep their precision whatever the generation.
+        // Other rows keep their precision whatever the generation, except 16 GB Blackwell (MXFP8).
         assert_eq!(plan(10.0, Family::Blackwell).precision, Precision::Int8);
+        let blackwell_16 = plan(16.0, Family::Blackwell);
+        assert_eq!(
+            (
+                blackwell_16.precision,
+                blackwell_16.basis,
+                blackwell_16.kv_cache_memory_bytes,
+                blackwell_16.decoder_half,
+            ),
+            (Precision::Mxfp8, Basis::Measured, 1024 * MIB, true)
+        );
     }
 
     #[test]
