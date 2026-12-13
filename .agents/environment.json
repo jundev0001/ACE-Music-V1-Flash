@@ -1,0 +1,3 @@
+{
+  "install": "set -e; command -v cargo >/dev/null && command -v rustc >/dev/null || { echo 'rustc/cargo missing: install a Rust toolchain (rustup) first' >&2; exit 1; }; command -v python3 >/dev/null || { echo 'python3 missing' >&2; exit 1; }; command -v uv >/dev/null || python3 -m pip install --user --quiet uv || curl -LsSf https://astral.sh/uv/install.sh | sh; cargo build --locked"
+}
