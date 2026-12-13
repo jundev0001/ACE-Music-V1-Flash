@@ -313,6 +313,7 @@ Options:
       --show <show>                Read a report by ID, 'latest', or the bundled 'reference'
       --compare <compare>          Compare the resulting report with a saved report ID
   -o, --output <output>            Write the complete report as Markdown (.md) or JSON
+      --save <save>                Also write the complete report as JSON to this file, replaced atomically
   -h, --help                       Print help
 ```
 

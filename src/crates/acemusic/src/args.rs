@@ -248,10 +248,11 @@ pub fn parser() -> Command {
             .arg(text("mode", "Comma-separated audio modes: stream,whole").conflicts_with_all(["list","show","full"]))
             .arg(text("concurrency", "Comma-separated AR levels: 1,2,4").conflicts_with_all(["list","show","full"]))
             .arg(flag("full", "Compare precisions, streaming and AR concurrency on that backend").conflicts_with_all(["show","list"]))
-            .arg(flag("list", "List saved performance reports").conflicts_with_all(["show","output","compare"]))
+            .arg(flag("list", "List saved performance reports").conflicts_with_all(["show","output","save","compare"]))
             .arg(text("show", "Read a report by ID, 'latest', or the bundled 'reference'"))
             .arg(text("compare", "Compare the resulting report with a saved report ID"))
-            .arg(text("output", "Write the complete report as Markdown (.md) or JSON").short('o')))
+            .arg(text("output", "Write the complete report as Markdown (.md) or JSON").short('o'))
+            .arg(text("save", "Also write the complete report as JSON to this file, replaced atomically")))
         .subcommand(client("examples", "List built-in or saved example prompts")
             .arg(text("language", "Language code, or instrumental"))
             .arg(text("style", "Match part of a style or family"))
@@ -292,6 +293,66 @@ pub fn parser() -> Command {
 mod tests {
     use super::parser;
     use clap::{ColorChoice, error::ErrorKind};
+
+    #[test]
+    fn every_precision_flag_offers_exactly_the_known_precisions() {
+        let known: Vec<&str> = acemusic::plan::Precision::ALL
+            .iter()
+            .map(|precision| precision.name())
+            .collect();
+        for path in [
+            &["serve"][..],
+            &["service", "start"],
+            &["setup"],
+            &["download"],
+        ] {
+            let mut command = parser();
+            for name in path {
+                command = command.find_subcommand(name).expect("subcommand").clone();
+            }
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == "precision")
+                .expect("--precision");
+            let offered: Vec<String> = argument
+                .get_possible_values()
+                .iter()
+                .map(|value| value.get_name().to_owned())
+                .collect();
+            assert_eq!(offered, known, "{path:?}");
+            // The parser itself refuses anything else, and names what it takes.
+            let mut arguments = vec!["acemusic"];
+            arguments.extend(path.iter().copied());
+            arguments.extend(["--precision", "fp16"]);
+            let error = parser()
+                .color(ColorChoice::Never)
+                .try_get_matches_from(arguments)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidValue, "{path:?}");
+            assert!(
+                error.to_string().contains("bf16, int8, int4, fp8, mxfp8"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_save_takes_a_file_and_refuses_list() {
+        let matches = parser()
+            .try_get_matches_from([
+                "acemusic", "profile", "--show", "latest", "--save", "r.json",
+            ])
+            .unwrap();
+        let (_, profile) = matches.subcommand().unwrap();
+        assert_eq!(
+            profile.get_one::<String>("save").map(String::as_str),
+            Some("r.json")
+        );
+        let refused = parser()
+            .try_get_matches_from(["acemusic", "profile", "--list", "--save", "r.json"])
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ArgumentConflict);
+    }
 
     #[test]
     fn documented_help_matches_parser_without_running_the_cli() {

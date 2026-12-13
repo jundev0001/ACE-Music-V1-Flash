@@ -53,14 +53,16 @@ impl Profiles {
         write_json(&self.path(id), &self.current)
     }
 
-    fn begin(&mut self) -> Result<String> {
+    /// `launch` is the service's `GET /api/launch` reply, kept so that the report says which
+    /// computer and launch configuration it measured.
+    fn begin(&mut self, launch: &Value) -> Result<String> {
         let id = new_id();
         fs::create_dir_all(self.root.join(&id))?;
         let report = json!({
             "schema":2, "id":id, "version":env!("CARGO_PKG_VERSION"), "started_at":now(),
             "status":"running", "progress":{"phase":"detect"}, "rows":[],
             "report_path":self.path(&id), "markdown_path":self.path(&id).with_extension("md"),
-            "completed_samples":0, "resolved_samples":0, "total_samples":0
+            "completed_samples":0, "resolved_samples":0, "total_samples":0, "launch":launch
         });
         write_json(&self.path(&id), &report)?;
         self.current = report;
@@ -241,7 +243,11 @@ impl Profiles {
         if !compact || report.is_null() {
             return Ok(report);
         }
-        // Polls carry the comparison table. Detailed timings are fetched on demand.
+        // Polls carry the comparison table. Detailed timings and the launch configuration
+        // are fetched on demand.
+        if let Some(fields) = report.as_object_mut() {
+            fields.remove("launch");
+        }
         if let Some(rows) = report["rows"].as_array_mut() {
             for row in rows {
                 row["sample_count"] = json!(row["samples"].as_array().map_or(0, Vec::len));
@@ -326,7 +332,7 @@ impl App {
             Some(value) => Some(self.engine().call("profile_validate", value.clone())?),
             None => None,
         };
-        let id = profiles.begin()?;
+        let id = profiles.begin(&self.launch)?;
         let response = json!({"id":id, "created":true});
         let app = self.clone();
         let handle = std::thread::spawn(move || {
@@ -354,7 +360,7 @@ mod tests {
     fn restart_retains_partial_samples_and_releases_the_device() -> Result<()> {
         let root = std::env::temp_dir().join(format!("ace-profile-{}", new_id()));
         let mut service = Profiles::open(root.clone())?;
-        let id = service.begin()?;
+        let id = service.begin(&Value::Null)?;
         service.fact(&json!({"id":id, "event":"plan", "data":{
             "suite":{"samples":[{"id":"a"},{"id":"b"}]},
             "rows":[{"index":0,"status":"running","samples":[{"id":"a","status":"ok"}]}]
@@ -366,11 +372,39 @@ mod tests {
         assert_eq!(saved["status"], "interrupted");
         assert_eq!(saved["rows"][0]["samples"][0]["id"], "a");
         assert_eq!(saved["resolved_samples"], 1);
-        let next = restarted.begin()?;
+        let next = restarted.begin(&Value::Null)?;
         assert!(restarted.stop(&id).is_err());
         restarted.stop(&next)?;
         assert!(root.join(next).join("cancel").is_file());
         assert_eq!(restarted.history()?.len(), 2);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_keeps_the_launch_it_measured() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("ace-profile-{}", new_id()));
+        let mut service = Profiles::open(root.clone())?;
+        let launch = json!({
+            "hardware": {"os": "linux", "gpus": [{"name": "Test GPU", "total_bytes": 10_u64 << 30}]},
+            "mode": "manual", "applied": {"precision": "int8", "compile_audio": true},
+            "saved": {"mode": "manual", "compile_audio": true}, "loop_depth": 2,
+        });
+        let id = service.begin(&launch)?;
+        // The plan the executor sends later does not replace it.
+        service
+            .fact(&json!({"id":id, "event":"plan", "data":{"suite":{"samples":[]}, "rows":[]}}))?;
+        let report = service.snapshot(Some(&id), false, None)?;
+        assert_eq!(report["launch"], launch);
+        assert_eq!(read_json(&service.path(&id))?["launch"], launch);
+        // Live polls stay small and leave it out.
+        let poll = service.snapshot(Some(&id), true, None)?;
+        assert!(poll.get("launch").is_none());
+        assert!(poll["started_at"].as_f64().is_some());
+        service.finish(json!({"status":"complete"}))?;
+        let finished = Profiles::open(root.clone())?.snapshot(Some(&id), false, None)?;
+        assert_eq!(finished["launch"], launch);
+        assert!(finished["finished_at"].as_f64().is_some());
         fs::remove_dir_all(root)?;
         Ok(())
     }

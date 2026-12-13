@@ -120,7 +120,7 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     })
 }
 
-pub(super) fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", super::new_id()));
     let result = (|| {
         let mut file = OpenOptions::new()

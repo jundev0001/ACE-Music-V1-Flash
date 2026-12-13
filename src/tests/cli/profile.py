@@ -209,6 +209,12 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(row["delta_" + field], expected)
         self.assertEqual(self.cli("--list")[0]["id"], run["id"])
         self.assertEqual(report, json.loads(Path(report["report_path"]).read_text()))
+        # The report keeps the launch it measured, as GET /api/launch describes it.
+        self.assertEqual(report["launch"], self.api("/api/launch"))
+        self.assertNotIn("launch", self.api("/api/profile?compact=1&id=" + run["id"]))
+        saved_json = self.out / "saved.json"
+        self.cli("--show", run["id"], "--save", str(saved_json))
+        self.assertEqual(json.loads(saved_json.read_text(encoding="utf-8")), report)
         self.assertEqual(report["suite"]["name"], "Reference songs (4)")
         self.assertEqual(report["rows"][0]["statistics"]["ar_stages"]["music"]["tokens"]["n"], 4)
         saved = Path(report["markdown_path"]).read_bytes()

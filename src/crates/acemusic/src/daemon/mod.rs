@@ -25,6 +25,7 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) use store::write_atomic;
 use store::{Job, Store, now};
 use uuid::Uuid;
 

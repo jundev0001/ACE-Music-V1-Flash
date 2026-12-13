@@ -135,6 +135,16 @@ fn environment_note(reported: Option<&str>) -> Option<String> {
     })
 }
 
+/// Write the report as `--json` prints it, through a temporary file beside `path`: a reader
+/// never sees half a report, and a failed write leaves the earlier file as it was.
+fn save_report(path: &Path, report: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(report)?;
+    bytes.push(b'\n');
+    // The temporary file is made in the report's folder, so a bare file name needs its own.
+    let path = std::path::absolute(path)?;
+    crate::daemon::write_atomic(&path, |file| Ok(file.write_all(&bytes)?))
+}
+
 fn connection_interrupted(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| matches!(cause.downcast_ref::<ureq::Error>(),
         Some(ureq::Error::Io(io_error)) if matches!(io_error.kind(),
@@ -480,6 +490,10 @@ impl Client<'_> {
                 fs::write(output, serde_json::to_vec_pretty(&report)?)?;
             }
         }
+        if let Some(path) = self.option("save") {
+            save_report(Path::new(path), &report)
+                .with_context(|| format!("Cannot write {path}"))?;
+        }
         let mut timings = Vec::new();
         let mut stages = Vec::new();
         for row in rows(&report["rows"])? {
@@ -783,6 +797,34 @@ impl Client<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_report_is_what_json_prints_and_replaces_the_file() {
+        let folder =
+            std::env::temp_dir().join(format!("acemusic-profile-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let saved = folder.join("report.json");
+        fs::write(&saved, "an earlier report").unwrap();
+        let mut report = profile_report::reference();
+        profile_report::enrich(&mut report);
+        save_report(&saved, &report).unwrap();
+        assert_eq!(
+            fs::read(&saved).unwrap(),
+            format!("{}\n", serde_json::to_string_pretty(&report).unwrap()).into_bytes()
+        );
+        // No temporary file is left beside it.
+        let names: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["report.json"]);
+        // A folder that does not exist is an error, and nothing is made there.
+        let nowhere = folder.join("missing").join("report.json");
+        assert!(save_report(&nowhere, &report).is_err());
+        assert!(!folder.join("missing").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_precision_that_is_not_installed_names_the_folder_and_the_download() {
