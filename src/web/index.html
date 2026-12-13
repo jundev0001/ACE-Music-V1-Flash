@@ -260,6 +260,18 @@
       <button type="button" id="settings-close" class="quiet glyph" aria-label="关闭" data-i18n-attr="aria-label:cover.setup.close">×</button>
     </div>
     <div class="settings-body">
+      <section id="runtime-settings" hidden>
+        <details class="fold" id="runtime-panel">
+          <summary><span data-i18n="settings.runtime">运行环境与硬件</span><span id="runtime-summary" class="runtime-summary"></span></summary>
+          <dl id="runtime-facts" class="runtime-facts"></dl>
+          <ul id="runtime-notes" class="runtime-notes"></ul>
+          <p id="runtime-overridden" class="hint runtime-warning" hidden></p>
+          <div class="runtime-tools">
+            <p id="runtime-sampled" class="hint" data-i18n="settings.runtime.sampled">可用显存是服务启动时测得的。</p>
+            <button type="button" id="runtime-refresh" class="quiet" data-i18n="settings.runtime.refresh">刷新</button>
+          </div>
+        </details>
+      </section>
       <section id="launch-settings" hidden>
         <h3 data-i18n="settings.launch">模型运行方式</h3>
         <p id="launch-device" class="hint"></p>
@@ -270,7 +282,7 @@
         <fieldset id="launch-manual">
           <div class="fields">
             <label><span data-i18n="settings.precision">语言模型</span>
-              <select id="launch-precision"><option value="bf16">BF16</option><option value="int8">INT8</option><option value="int4">INT4</option><option value="fp8">FP8</option><option value="mxfp8">MXFP8</option></select></label>
+              <select id="launch-precision"><option value="" data-i18n="settings.precision.auto" data-i18n-values='{"value":""}'>推荐</option><option value="bf16">BF16</option><option value="mxfp8">MXFP8</option><option value="fp8">FP8</option><option value="int8">INT8</option><option value="int4">INT4</option></select></label>
             <label><span data-i18n="settings.generation">生成方式</span>
               <select id="launch-staged"><option value="false" data-i18n="settings.streamed">流式：边生成边听</option><option value="true" data-i18n="settings.staged">分阶段：先写完整首，再渲染</option></select></label>
           </div>
@@ -279,7 +291,18 @@
             <input id="launch-audio_vram_gib" type="number" min="0.5" step="0.5" inputmode="decimal" placeholder="4"></label>
           <label class="choice"><input type="checkbox" id="launch-split_vocab"><span data-i18n="settings.split_vocab">词表拆分：写音乐时少占约 1 GiB</span></label>
           <label class="choice"><input type="checkbox" id="launch-decoder_half"><span data-i18n="settings.decoder_half">半精度解码器：更快，显存减半</span></label>
+          <div id="launch-vllm">
+            <div class="fields">
+              <label><span data-i18n="settings.gpu_memory_utilization">vLLM 显存占比（0–1）</span>
+                <input id="launch-gpu_memory_utilization" type="number" min="0.05" max="1" step="any" inputmode="decimal"></label>
+              <label><span data-i18n="settings.kv_cache_mib">语言模型 KV 缓存（MiB）</span>
+                <input id="launch-kv_cache_mib" type="number" min="1" step="any" inputmode="decimal"></label>
+            </div>
+            <p class="hint" data-i18n="settings.vllm.hint">留空则使用推荐值。只有 vLLM 语言模型读取这两项。</p>
+          </div>
         </fieldset>
+        <label class="choice"><input type="radio" name="launch-mode" value="off"><span><span data-i18n="settings.launch.off">关闭自动配置</span><small data-i18n="settings.launch.off.hint">服务按自己的默认值启动。</small></span></label>
+        <p id="launch-restart" class="hint" data-i18n="settings.launch.restart">运行方式在服务启动时生效；“保存并重启服务”会立即重启。启动时给出的选项（命令行参数、ACEMUSIC_ 环境变量）仍然优先：要去掉它们，请运行 acemusic service stop &amp;&amp; acemusic service start。</p>
       </section>
       <section id="desktop-settings" hidden>
         <h3 data-i18n="settings.desktop">桌面端</h3>

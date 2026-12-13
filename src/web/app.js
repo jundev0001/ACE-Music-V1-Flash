@@ -1160,6 +1160,8 @@ function showModelReadiness(info) {
   $("retake").disabled=!modelReady||!player.frontier;
   $("score-retake").disabled=!modelReady||score.edited||!score.model?.bars;
   showScoreActions();
+  // Settings cannot be open before the readout is set up, which is after the first info.
+  if($("settings-dialog").open) renderRuntime();
 }
 
 $("initialize-model").onclick=async()=>{
@@ -1501,19 +1503,33 @@ const showAudioBudget=()=>{
 const launchMode=()=>document.querySelector('input[name="launch-mode"]:checked')?.value;
 // On Apple silicon only streamed or staged is chosen; the precision has its own switch.
 const launchMlx=()=>launchPlan?.recommended?.runtime==="mlx";
+// An empty precision, memory share or cache size keeps the recommendation's. The cache is
+// entered in MiB; a byte count divided by a power of two converts back exactly.
 const fillLaunch=(choices)=>{
-  if (choices.precision) $("launch-precision").value=choices.precision;
+  $("launch-precision").value=choices.precision ?? "";
   $("launch-staged").value=String(Boolean(choices.staged));
   LAUNCH_SWITCHES.forEach((name)=>{ $(`launch-${name}`).checked=Boolean(choices[name]); });
   $("launch-audio_vram_gib").value=choices.audio_vram_gib ?? "";
+  $("launch-gpu_memory_utilization").value=choices.gpu_memory_utilization ?? "";
+  $("launch-kv_cache_mib").value=choices.kv_cache_memory_bytes ? String(choices.kv_cache_memory_bytes/2**20) : "";
   showAudioBudget();
+};
+const recommendedChoices=()=>({...launchPlan.recommended,precision:"",gpu_memory_utilization:null,kv_cache_memory_bytes:null});
+// The form edits what was saved; the runtime readout above it shows what this launch applied.
+const savedChoices=(found)=>{
+  const saved=found.saved||{};
+  return {...found.recommended,...found.applied,...saved,precision:saved.precision,
+    gpu_memory_utilization:saved.gpu_memory_utilization,kv_cache_memory_bytes:saved.kv_cache_memory_bytes};
 };
 const showLaunchMode=()=>{
   const manual=launchMode()==="manual";
   // The recommendation is shown, greyed, while it is the one in use.
-  if (!manual && launchPlan) fillLaunch(launchPlan.recommended);
+  if (!manual && launchPlan?.recommended) fillLaunch(recommendedChoices());
   $("launch-manual").disabled=!manual;
 };
+// The GPU the models run on, as the service picks it: the first whose vendor has a plan.
+// Windows lists an integrated adapter before the discrete one.
+const planningGpu=(gpus=[])=>gpus.find((gpu)=>["nvidia","apple","amd","musa"].includes(gpu.vendor))||gpus[0];
 const showLaunch=(found)=>{
   launchPlan=found;
   serviceLog=found.log||null;
@@ -1524,44 +1540,170 @@ const showLaunch=(found)=>{
   depth.value=String(found.loop_depth ?? 2);
   depth.disabled=["cli","env"].includes(found.loop_depth_source);
   $("launch-settings").hidden=false;
+  renderRuntime();
   // Depth still applies to runtimes without a hardware recommendation.
-  if (!found.recommended || found.mode==="off") {
+  if (!found.recommended) {
     document.querySelectorAll('input[name="launch-mode"]').forEach((input)=>{ input.closest("label").hidden=true; });
     $("launch-manual").hidden=true;
     return;
   }
   const plan=found.recommended;
-  const gpu=found.hardware?.gpus?.[0];
-  $("launch-device").textContent=gpu ? `${gpu.name} · ${(gpu.total_bytes/2**30).toFixed(1)} GiB` : "";
+  const gpu=planningGpu(found.hardware?.gpus);
+  $("launch-device").textContent=gpu?.total_bytes ? `${gpu.name} · ${(gpu.total_bytes/2**30).toFixed(1)} GiB` : gpu?.name||"";
   const mlx=launchMlx();
   const parts=[...(mlx?[]:[plan.precision.toUpperCase()]),t(plan.staged?"settings.staged.short":"settings.streamed.short"),
     ...LAUNCH_SWITCHES.filter((name)=>plan[name]).map((name)=>t(`settings.${name}.short`))];
   $("launch-precision").closest("label").hidden=mlx;
   LAUNCH_SWITCHES.forEach((name)=>{ $(`launch-${name}`).closest("label").hidden=mlx; });
   $("launch-audio_vram_gib").closest("label").hidden=mlx;
+  $("launch-vllm").hidden=mlx;
   $("launch-recommended").textContent=parts.join(" · ");
-  const manual=found.mode==="manual";
-  document.querySelector(`input[name="launch-mode"][value="${manual?"manual":"auto"}"]`).checked=true;
-  fillLaunch(manual ? {...plan,...found.applied} : plan);
+  // "Recommended" names the precision it stands for; the empty memory fields show theirs.
+  const recommended=$("launch-precision").options[0];
+  recommended.dataset.i18nValues=JSON.stringify({value:plan.precision.toUpperCase()});
+  recommended.textContent=t("settings.precision.auto",{value:plan.precision.toUpperCase()});
+  $("launch-gpu_memory_utilization").placeholder=plan.gpu_memory_utilization ? String(plan.gpu_memory_utilization) : "";
+  $("launch-kv_cache_mib").placeholder=plan.kv_cache_memory_bytes ? String(plan.kv_cache_memory_bytes/2**20) : "";
+  const saved=["manual","off"].includes(found.mode) ? found.mode : "auto";
+  document.querySelector(`input[name="launch-mode"][value="${saved}"]`).checked=true;
+  fillLaunch(saved==="manual" ? savedChoices(found) : recommendedChoices());
   showLaunchMode();
 };
 const launchChoices=()=>{
   if (!launchPlan) return undefined;
   const select=$("launch-loop-depth");
   const depth=select.disabled ? launchPlan.saved?.loop_depth : Number(select.value);
-  if (!launchPlan.recommended || launchPlan.mode==="off") {
-    return {...launchPlan.saved,mode:launchPlan.mode,loop_depth:depth};
-  }
-  if (launchMode()!=="manual") return {mode:"auto",loop_depth:depth};
+  if (!launchPlan.recommended) return {...launchPlan.saved,mode:launchPlan.mode,loop_depth:depth};
+  const chosen=launchMode()||"auto";
+  if (chosen!=="manual") return {mode:chosen,loop_depth:depth};
   if (launchMlx()) return {mode:"manual",loop_depth:depth,staged:$("launch-staged").value==="true"};
+  const precision=$("launch-precision").value;
   const budget=Number($("launch-audio_vram_gib").value);
-  return {mode:"manual",loop_depth:depth,precision:$("launch-precision").value,staged:$("launch-staged").value==="true",
+  const share=Number($("launch-gpu_memory_utilization").value);
+  const cache=Number($("launch-kv_cache_mib").value);
+  return {mode:"manual",loop_depth:depth,...(precision ? {precision} : {}),staged:$("launch-staged").value==="true",
     ...Object.fromEntries(LAUNCH_SWITCHES.map((name)=>[name,$(`launch-${name}`).checked])),
-    ...($("launch-low_vram").checked && budget>0 ? {audio_vram_gib:budget} : {})};
+    ...($("launch-low_vram").checked && budget>0 ? {audio_vram_gib:budget} : {}),
+    ...(share>0 ? {gpu_memory_utilization:share} : {}),
+    ...(cache>0 ? {kv_cache_memory_bytes:Math.round(cache*2**20)} : {})};
 };
 document.querySelectorAll('input[name="launch-mode"]').forEach((input)=>{ input.onchange=showLaunchMode; });
 $("launch-low_vram").addEventListener("change",showAudioBudget);
-$("settings-open").onclick=()=>$("settings-dialog").showModal();
+
+// Runtime and hardware: what this launch found, applied and loaded, from /api/launch,
+// /api/info, /api/startup and /api/service/config. The choices below it change the next start.
+const BACKEND_NAMES={vllm:"vLLM",mlx:"MLX",pytorch:"PyTorch",cpp:"C++",nanovllm:"nano-vLLM",transformers:"Transformers"};
+let runtimeStartup=null, runtimeConfig=null, runtimeRequest=null;
+const gibText=(bytes)=>(bytes/2**30).toFixed(1);
+const secondsText=(seconds)=>`${seconds.toFixed(1)} s`;
+// Saved manual choices this start did not use: a flag, an ACEMUSIC_ variable or a missing
+// model folder came first. Only the fields the launch reports can be compared.
+function overriddenChoices(found) {
+  const saved=found?.saved, applied=found?.applied;
+  if (saved?.mode!=="manual" || !applied) return [];
+  return ["precision","staged",...LAUNCH_SWITCHES,"audio_vram_gib","gpu_memory_utilization","kv_cache_memory_bytes"]
+    .filter((key)=>key in saved && key in applied && saved[key]!==applied[key]);
+}
+function runtimeFacts() {
+  const info=lastInfo||{}, found=launchPlan||{}, applied=found.applied||{}, startup=runtimeStartup||{};
+  const rows=[];
+  const add=(key,value,state)=>{ if (value!=null && value!=="") rows.push({key,value,state}); };
+  if (info.readiness) add("settings.runtime.status",t("model."+info.readiness),info.readiness);
+  const gpu=planningGpu(found.hardware?.gpus);
+  // The engine samples memory again when it starts; it names the GPU the same way.
+  const sampledGpus=startup.hardware?.gpus||[];
+  const sampled=sampledGpus.find((item)=>item.name===gpu?.name)||(sampledGpus.length===1||!gpu ? sampledGpus[0] : null);
+  const name=gpu?.name||sampled?.name;
+  if (name) add("settings.runtime.gpu",[name,gpu?.driver&&t("settings.runtime.driver",{version:gpu.driver}),
+    found.hardware?.simulated&&t("settings.runtime.simulated")].filter(Boolean).join(" · "));
+  const total=gpu?.total_bytes||sampled?.total_bytes;
+  const free=gpu?.free_bytes ?? sampled?.available_bytes;
+  const sampledFree=Boolean(total) && Number.isFinite(free);
+  if (total) {
+    const unified=found.hardware?.unified_memory ?? sampled?.memory_kind==="Unified memory";
+    add(unified ? "settings.runtime.unified" : "settings.runtime.vram",
+      sampledFree ? t("settings.runtime.free",{total:gibText(total),free:gibText(free)}) : `${gibText(total)} GiB`);
+  }
+  const lm=info.lm_backend||applied.language_model, audio=info.audio_backend||applied.audio;
+  if (lm||audio) add("settings.runtime.backend",t("settings.runtime.backend.value",{
+    lm:BACKEND_NAMES[lm]||lm||"—",
+    audio:(BACKEND_NAMES[audio]||audio||"—")+(info.audio_device ? ` (${info.audio_device})` : "")}));
+  const precision=info.flash_precision||applied.precision?.toUpperCase();
+  add("settings.runtime.precision",precision);
+  add("settings.loop_depth",found.loop_depth ?? info.loop_depth);
+  // The options the service runs with say what this start did, also when nothing was planned.
+  const staged=runtimeConfig?.staged!=null ? runtimeConfig.staged==="true" : applied.staged;
+  if (staged!=null) add("settings.generation",t(staged ? "settings.staged.short" : "settings.streamed.short"));
+  if (LAUNCH_SWITCHES.some((key)=>key in applied)) {
+    const on=LAUNCH_SWITCHES.filter((key)=>applied[key]===true).map((key)=>t(`settings.${key}.short`));
+    if (applied.audio_vram_gib) on.push(t("settings.runtime.audio_cap",{n:applied.audio_vram_gib}));
+    add("settings.runtime.switches",on.length ? on.join(t("list.separator")) : t("settings.runtime.none"));
+  }
+  const memory=[];
+  if (applied.gpu_memory_utilization) memory.push(t("settings.runtime.share",{percent:Math.round(applied.gpu_memory_utilization*100)}));
+  if (applied.kv_cache_memory_bytes) memory.push(t("settings.runtime.kv",{n:Math.round(applied.kv_cache_memory_bytes/2**20)}));
+  add("settings.runtime.vllm",memory.join(" · "));
+  if (found.mode) {
+    const chosen=found.mode==="off" ? "off" : found.applied ? found.mode : "unapplied";
+    add("settings.runtime.config",[t(`settings.runtime.mode.${chosen}`),found.applied&&found.recommended?.tier].filter(Boolean).join(" · "));
+  }
+  const took=startup.seconds ?? info.warmup_seconds;
+  if (Number.isFinite(took)) add("settings.runtime.startup",secondsText(took));
+  const models=startup.models||[];
+  if (models.length) add("settings.runtime.load",models.map((model)=>model.status==="failed"
+    ? t("settings.runtime.load_failed",{name:model.name,error:serverText(model.error||"")})
+    : `${model.name} ${model.status==="loaded"&&Number.isFinite(model.seconds) ? secondsText(model.seconds) : "…"}`).join(" · "),
+    models.some((model)=>model.status==="failed") ? "failed" : "");
+  const warmup=Object.entries(startup.warmup||{}).filter(([,item])=>item&&typeof item==="object");
+  if (warmup.length) {
+    const label={lm:"LM",dit:"DiT",decoder:t("settings.runtime.decoder")};
+    add("settings.runtime.warmup",warmup.map(([component,item])=>`${label[component]||component} ${item.status==="warmed"&&Number.isFinite(item.seconds) ? secondsText(item.seconds) : "…"}`).join(" · "),
+      warmup.some(([,item])=>item.status==="failed") ? "failed" : "");
+  }
+  return {rows,summary:[name,BACKEND_NAMES[lm]||lm,precision].filter(Boolean).join(" · "),sampledFree};
+}
+function renderRuntime() {
+  const {rows,summary,sampledFree}=runtimeFacts();
+  $("runtime-settings").hidden=!rows.length;
+  $("runtime-summary").textContent=summary;
+  $("runtime-facts").replaceChildren(...rows.map(({key,value,state})=>{
+    const row=document.createElement("div"), term=document.createElement("dt"), detail=document.createElement("dd");
+    term.textContent=t(key);
+    detail.textContent=value;
+    if (state) detail.dataset.state=state;
+    row.append(term,detail);
+    return row;
+  }));
+  $("runtime-notes").replaceChildren(...(launchPlan?.notes||[]).map((note)=>{
+    const item=document.createElement("li");
+    item.textContent=serverText(note);
+    return item;
+  }));
+  const overridden=overriddenChoices(launchPlan);
+  $("runtime-overridden").hidden=!overridden.length;
+  $("runtime-overridden").textContent=overridden.length ? t("settings.runtime.overridden",{names:overridden.join(", ")}) : "";
+  $("runtime-sampled").hidden=!sampledFree;
+}
+// The launch and its hardware are fixed for a run; readiness and loading change, and are read
+// again whenever the readout is shown or asked for.
+function refreshRuntime() {
+  runtimeRequest??=(async()=>{
+    const read=(path)=>api(path).then((response)=>response.json()).catch(()=>null);
+    const [info,startup,config]=await Promise.all([read("/api/info"),read("/api/startup"),runtimeConfig ?? read("/api/service/config")]);
+    if (startup) runtimeStartup=startup;
+    if (config) runtimeConfig=config;
+    if (info && mode==="live") showModelReadiness(info);
+    renderRuntime();
+  })().finally(()=>{ runtimeRequest=null; });
+  return runtimeRequest;
+}
+$("runtime-refresh").onclick=()=>refreshRuntime();
+$("runtime-panel").addEventListener("toggle",()=>{
+  store("runtime-open",String($("runtime-panel").open));
+  if ($("runtime-panel").open) refreshRuntime();
+});
+if (stored("runtime-open")==="true") $("runtime-panel").open=true;
+$("settings-open").onclick=()=>{ $("settings-dialog").showModal(); refreshRuntime(); };
 // The desktop client opens the page with ?client=desktop; only there is there a tray.
 if (new URLSearchParams(location.search).get("client")==="desktop") {
   api("/api/desktop").then((response)=>response.json()).then((desktop)=>{
@@ -1645,14 +1787,20 @@ api("/api/settings").then((response)=>response.json()).then((directories)=>{
 });
 api("/api/launch").then((response)=>response.json()).then(showLaunch).catch(()=>{});
 $("save-directories").onclick=async()=>{
+  // The service takes any positive share and size; the fields hold them to what vLLM accepts.
+  if (launchMode()==="manual" && !$("launch-vllm").hidden) {
+    for (const field of [$("launch-gpu_memory_utilization"),$("launch-kv_cache_mib")]) if (!field.reportValidity()) return;
+  }
+  const launch=launchChoices();
   try {
-    await api("/api/settings",{models:$("models-directory").value.trim(),audio:$("audio-directory").value.trim(),launch:launchChoices()});
+    await api("/api/settings",{models:$("models-directory").value.trim(),audio:$("audio-directory").value.trim(),launch});
   } catch (failure) {
     $("directories-note").textContent=serverText(failure.message);
     return;
   }
   $("save-directories").disabled=true;
-  $("directories-note").textContent=t("settings.restarting");
+  // Launch choices are read when the service starts: this restart is what applies them.
+  $("directories-note").textContent=t(launch ? "settings.launch.saved" : "settings.restarting");
   const wait=setInterval(async()=>{
     const answer=await fetch("/api/settings").catch(()=>null);
     if (answer?.ok && (await answer.json()).models) { clearInterval(wait); window.location.reload(); }
