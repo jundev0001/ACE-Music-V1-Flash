@@ -103,15 +103,11 @@ class AceMusicFlashAudioDecoder:
         features = latent.T.unsqueeze(0)
         network = self.forward if len(latent) == self.chunk else self.model
         left, right = network(features.half() if self.half else features)
-        waveforms = []
-        for channel in (left, right):
-            channel = channel.float()
-            spectrum = torch.complex(channel[:, 0], channel[:, 1]).transpose(1, 2)
-            spectrum = F.pad(spectrum, (0, 0, 0, 1))  # the head omits the Nyquist bin
-            waveforms.append(
-                istft_center_true(spectrum, 4096, 480, 4096, self.window, len(latent) * self.samples_per_latent)[0]
-            )
-        return torch.stack(waveforms, dim=1)
+        stereo = torch.cat((left, right), dim=0).float()
+        spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
+        spectrum = F.pad(spectrum, (0, 0, 0, 1))  # the head omits the Nyquist bin
+        waveforms = istft_center_true(spectrum, 4096, 480, 4096, self.window, len(latent) * self.samples_per_latent)
+        return waveforms.transpose(0, 1).contiguous()
 
     def iter_pcm(self, latent, *, start_sample=0):
         """Yield stable consecutive [samples, 2] tensors starting at a window-local offset."""
