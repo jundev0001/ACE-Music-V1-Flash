@@ -21,10 +21,27 @@ STEPS = (
     (float("inf"), 4096, 0.6),
 )
 
+# Measured 16 GB Blackwell (sm_120) override, matching plan.rs's `Family::Blackwell` branch.
+BLACKWELL_16GB_RANGE = (12.5, 22.0)
+BLACKWELL_16GB_BUDGET = (1024 * MIB, 0.45)
 
-def budget(total_bytes):
+
+def is_blackwell_capability(capability):
+    """True when ``capability`` is an NVIDIA Blackwell CUDA compute capability (sm_10x/sm_12x)."""
+    if not capability or len(capability) < 1:
+        return False
+    try:
+        major = int(capability[0])
+    except (TypeError, ValueError):
+        return False
+    return major in (10, 12)
+
+
+def budget(total_bytes, *, blackwell=False):
     """(KV cache bytes, vLLM memory share) for a card of ``total_bytes``."""
     gib = total_bytes / GIB
+    if blackwell and BLACKWELL_16GB_RANGE[0] < gib <= BLACKWELL_16GB_RANGE[1]:
+        return BLACKWELL_16GB_BUDGET
     for largest, kv_mib, share in STEPS:
         if gib <= largest:
             return kv_mib * MIB, share

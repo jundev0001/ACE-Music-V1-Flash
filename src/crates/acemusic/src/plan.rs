@@ -258,6 +258,8 @@ pub fn for_gpu(total_bytes: u64, free_bytes: Option<u64>, family: Family) -> Pla
         .expect("the last row has no upper limit");
     let mut notes = Vec::new();
     let mut precision = row.precision;
+    let mut kv_cache_mib = row.kv_cache_mib;
+    let mut gpu_memory_utilization = row.gpu_memory_utilization;
     let mut basis = row.basis;
     if row.tier == "8 GB" {
         // The GPUs with FP8 arithmetic run an 8-bit model in the memory of this row.
@@ -280,6 +282,14 @@ pub fn for_gpu(total_bytes: u64, free_bytes: Option<u64>, family: Family) -> Pla
             }
             _ => {}
         }
+    } else if row.tier == "16 GB" && family == Family::Blackwell {
+        // Measured on Windows 11 + RTX 5070 Ti (16 GB, sm_120): lossless full-precision
+        // BF16 LM + reduced DSpark streams alongside parked BF16 text encoders, BF16 DiT
+        // and compiled FP32 decoder within a 1 GiB KV cache (14.4-14.5 GiB peak / 15.92 GiB).
+        precision = Precision::Bf16;
+        kv_cache_mib = 1024;
+        gpu_memory_utilization = 0.45;
+        basis = Basis::Measured;
     }
     let supported = gib >= SMALLEST_GIB;
     if !supported {
@@ -315,8 +325,8 @@ pub fn for_gpu(total_bytes: u64, free_bytes: Option<u64>, family: Family) -> Pla
         split_vocab: row.split_vocab,
         decoder_half: row.decoder_half,
         audio_vram_gib: row.audio_vram_gib,
-        kv_cache_memory_bytes: row.kv_cache_mib * MIB,
-        gpu_memory_utilization: row.gpu_memory_utilization,
+        kv_cache_memory_bytes: kv_cache_mib * MIB,
+        gpu_memory_utilization,
         basis,
         notes,
     }
@@ -606,8 +616,50 @@ mod tests {
         assert_eq!(plan(8.0, Family::Ada).precision, Precision::Fp8);
         assert_eq!(plan(8.0, Family::Ampere).precision, Precision::Int4);
         assert_eq!(plan(8.0, Family::Unknown).precision, Precision::Int4);
-        // Other rows keep their precision whatever the generation.
+        // Other rows keep their precision whatever the generation, except 16 GB Blackwell.
         assert_eq!(plan(10.0, Family::Blackwell).precision, Precision::Int8);
+        assert_eq!(plan(12.0, Family::Blackwell).precision, Precision::Int8);
+        assert_eq!(plan(24.0, Family::Blackwell).precision, Precision::Bf16);
+    }
+
+    #[test]
+    fn sixteen_gigabytes_blackwell_uses_measured_lossless_bf16_plan_and_leaves_others_unchanged() {
+        let blackwell = plan(16.0, Family::Blackwell);
+        assert_eq!(
+            (
+                blackwell.precision,
+                blackwell.basis,
+                blackwell.kv_cache_memory_bytes,
+                blackwell.gpu_memory_utilization,
+                blackwell.decoder_half,
+            ),
+            (Precision::Bf16, Basis::Measured, 1024 * MIB, 0.45, false)
+        );
+        for family in [Family::Ada, Family::Ampere, Family::Turing, Family::Unknown] {
+            let other = plan(16.0, family);
+            assert_eq!(
+                (
+                    other.precision,
+                    other.basis,
+                    other.kv_cache_memory_bytes,
+                    other.gpu_memory_utilization,
+                    other.decoder_half,
+                ),
+                (Precision::Int8, Basis::Estimate, 2048 * MIB, 0.5, false),
+                "non-Blackwell 16 GB plan must stay unchanged for {family:?}"
+            );
+        }
+        let large_blackwell = plan(24.0, Family::Blackwell);
+        assert_eq!(
+            (
+                large_blackwell.precision,
+                large_blackwell.basis,
+                large_blackwell.kv_cache_memory_bytes,
+                large_blackwell.gpu_memory_utilization,
+                large_blackwell.decoder_half,
+            ),
+            (Precision::Bf16, Basis::Estimate, 4096 * MIB, 0.6, false)
+        );
     }
 
     #[test]

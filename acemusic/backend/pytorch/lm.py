@@ -435,9 +435,11 @@ class AceMusicFlashLoopLM(LMStages):
             # card; the DiT and the decoder share it, so what was not given is sized to it.
             import torch
 
-            from ..vllm_budget import budget
+            from ..vllm_budget import budget, is_blackwell_capability
 
-            kv_cache, share = budget(torch.cuda.get_device_properties(0).total_memory)
+            props = torch.cuda.get_device_properties(0)
+            blackwell = current_platform.is_cuda() and is_blackwell_capability((props.major, props.minor))
+            kv_cache, share = budget(props.total_memory, blackwell=blackwell)
             kv_cache_memory_bytes = kv_cache if kv_cache_memory_bytes is None else kv_cache_memory_bytes
             gpu_memory_utilization = share if gpu_memory_utilization is None else gpu_memory_utilization
         options["kv_cache_memory_bytes"] = kv_cache_memory_bytes

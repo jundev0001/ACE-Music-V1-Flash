@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from ..backend import BITS_SCHEME, checkpoint_scheme, converted_drafter, mlx_language_model
-from ..backend.vllm_budget import budget as vllm_budget
+from ..backend.vllm_budget import budget as vllm_budget, is_blackwell_capability
 from ..host.logging_setup import get_logger
 from ..process import NO_WINDOW
 from ..backend.cpp.engine import AUDIO_PROGRAM, DATA, LM_PROGRAM, program_directory
@@ -122,6 +122,8 @@ if 'torch' in packages and sys.argv[1] == 'gpu':
                        runtime='musa' if musa else ('rocm' if torch.version.hip else 'cuda'),
                        runtime_version=torch.version.hip or torch.version.cuda or torch.__version__,
                        uuid=str(getattr(p, 'uuid', '') or ''))
+            if gpu['runtime'] == 'cuda':
+                gpu['capability'] = [p.major, p.minor]
             mask = os.environ.get('MUSA_VISIBLE_DEVICES' if musa else
                                   'HIP_VISIBLE_DEVICES' if torch.version.hip else 'CUDA_VISIBLE_DEVICES')
             if torch.version.hip and not mask:
@@ -354,7 +356,9 @@ def configuration(args, device, backend, bits):
                 # The audio models share the card: the plan's budget for its size, whatever the
                 # executor was started with (a service on another runtime passes none, and the
                 # worker's old default was vLLM owning the card).
-                kv_cache, share = vllm_budget(total * 1024**2)
+                gpu = device["gpu"]
+                blackwell = gpu.get("runtime") == "cuda" and is_blackwell_capability(gpu.get("capability"))
+                kv_cache, share = vllm_budget(total * 1024**2, blackwell=blackwell)
                 config.kv_cache_memory_bytes = min(config.kv_cache_memory_bytes or kv_cache, kv_cache)
                 if config.gpu_memory_utilization is None:
                     config.gpu_memory_utilization = share

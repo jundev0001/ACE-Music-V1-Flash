@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from acemusic.backend.vllm_budget import GIB, MIB, budget
+from acemusic.backend.vllm_budget import GIB, MIB, budget, is_blackwell_capability
 from acemusic.profile.device import configuration
 
 PLAN = Path(__file__).resolve().parents[1] / "crates" / "acemusic" / "src" / "plan.rs"
@@ -31,11 +31,14 @@ def plan_rows():
     return rows
 
 
-def vllm_device(total_mib):
+def vllm_device(total_mib, *, runtime="rocm", capability=None):
+    gpu = {"runtime": runtime, "total_mib": total_mib}
+    if capability is not None:
+        gpu["capability"] = list(capability)
     return dict(
         ar_environment={"packages": {"vllm": "test"}},
         audio_environment={"packages": {}, "gpu": {"name": "test"}},
-        gpu={"runtime": "rocm", "total_mib": total_mib},
+        gpu=gpu,
     )
 
 
@@ -87,6 +90,35 @@ class BudgetTest(unittest.TestCase):
             config, _, _ = configuration(launch(root, kv_cache=GIB, share=0.4), vllm_device(16304), "pytorch", 16)
             self.assertEqual(config.kv_cache_memory_bytes, GIB)
             self.assertEqual(config.gpu_memory_utilization, 0.4)
+
+    def test_a_16_gib_blackwell_card_uses_the_measured_1_gib_budget_without_affecting_others(self):
+        self.assertEqual(budget(16304 * MIB, blackwell=True), (GIB, 0.45))
+        self.assertEqual(budget(16304 * MIB, blackwell=False), (2 * GIB, 0.5))
+        self.assertEqual(budget(12 * GIB, blackwell=True), (GIB, 0.4))
+        self.assertEqual(budget(24 * GIB, blackwell=True), (4 * GIB, 0.6))
+        self.assertTrue(is_blackwell_capability((12, 0)))
+        self.assertTrue(is_blackwell_capability([10, 0]))
+        self.assertFalse(is_blackwell_capability((8, 9)))
+        self.assertFalse(is_blackwell_capability((9, 0)))
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            models(root)
+            bw = vllm_device(16304, runtime="cuda", capability=(12, 0))
+            config, env, metadata = configuration(launch(root), bw, "pytorch", 16)
+            self.assertEqual(config.kv_cache_memory_bytes, GIB)
+            self.assertEqual(config.gpu_memory_utilization, 0.45)
+            self.assertNotIn("ACEMUSIC_LOW_VRAM", env)
+            self.assertEqual(metadata["kv_cache_bytes"], GIB)
+
+            for other in (
+                vllm_device(16304, runtime="cuda", capability=(8, 9)),
+                vllm_device(16304, runtime="rocm", capability=(12, 0)),
+            ):
+                config, _, metadata = configuration(launch(root), other, "pytorch", 16)
+                self.assertEqual(config.kv_cache_memory_bytes, 2 * GIB)
+                self.assertEqual(config.gpu_memory_utilization, 0.5)
+                self.assertEqual(metadata["kv_cache_bytes"], 2 * GIB)
 
     def test_a_worker_command_without_budgets_leaves_them_to_the_worker(self):
         from acemusic.backend import add_model_arguments

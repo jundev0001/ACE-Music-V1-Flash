@@ -436,6 +436,23 @@ pub fn decide(
         set("VLLM_USE_FLASHINFER_SAMPLER", "0".into(), &mut launch);
         set("PYTHONUTF8", "1".into(), &mut launch);
     }
+    if recommended.as_ref().is_some_and(|plan| plan.tier == "16 GB")
+        && hardware.gpu().is_some_and(|gpu| {
+            gpu.vendor == "nvidia" && gpu.family == acemusic::hardware::Family::Blackwell
+        })
+    {
+        // Measured on RTX 5070 Ti (16 GB, sm_120): keep full-precision BF16 text encoders
+        // parked between songs (-1.89 GiB VRAM, bit-exact), keep the audio decoder in FP32
+        // unless the user explicitly requested float16, and use expandable CUDA allocator
+        // segments in the audio worker (-1.92 GiB reserved slab overhead).
+        if !launch.staged && !chosen["low_vram"].as_bool().unwrap_or(false) {
+            set("ACEMUSIC_PARK_ENCODERS", "1".into(), &mut launch);
+            set("ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS", "1".into(), &mut launch);
+        }
+        if !chosen["decoder_half"].as_bool().unwrap_or(false) {
+            set("ACEMUSIC_DECODER_HALF", "0".into(), &mut launch);
+        }
+    }
     report["applied"] = Value::Object(applied);
     report["notes"] = json!(notes);
     launch.report = report;
@@ -1071,6 +1088,84 @@ mod tests {
                 .any(|note| note.as_str().unwrap().contains("needs more GPU memory"))
         );
         assert!(summary(&launch.report).contains("language model bf16, streamed, low_vram"));
+    }
+
+    #[test]
+    fn blackwell_16gb_uses_lossless_audio_switches_without_affecting_other_gpus() {
+        let root = models(&["lm", "lm-int8"]);
+        let bw16 = decide(
+            &computer(16, Family::Blackwell),
+            &Flags::default(),
+            &json!({}),
+            &root,
+            &|_| None,
+        );
+        assert_eq!(bw16.report["applied"]["precision"], "bf16");
+        assert_eq!(variable(&bw16, "ACEMUSIC_PARK_ENCODERS"), Some("1"));
+        assert_eq!(
+            variable(&bw16, "ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS"),
+            Some("1")
+        );
+        assert_eq!(variable(&bw16, "ACEMUSIC_DECODER_HALF"), Some("0"));
+
+        // Manual decoder_half=true is honored instead of forcing FP32.
+        let half = decide(
+            &computer(16, Family::Blackwell),
+            &Flags::default(),
+            &json!({"mode": "manual", "decoder_half": true}),
+            &root,
+            &|_| None,
+        );
+        assert_eq!(variable(&half, "ACEMUSIC_DECODER_HALF"), Some("1"));
+
+        // Explicit user env overrides always win.
+        let overridden = decide(
+            &computer(16, Family::Blackwell),
+            &Flags::default(),
+            &json!({}),
+            &root,
+            &|name| match name {
+                "ACEMUSIC_PARK_ENCODERS"
+                | "ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS"
+                | "ACEMUSIC_DECODER_HALF" => Some("custom".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(variable(&overridden, "ACEMUSIC_PARK_ENCODERS"), None);
+        assert_eq!(
+            variable(&overridden, "ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS"),
+            None
+        );
+        assert_eq!(variable(&overridden, "ACEMUSIC_DECODER_HALF"), None);
+
+        // Linux 16 GB Blackwell gets the same OS-independent lossless audio switches
+        // so its BF16 plan stays self-consistent with plan.rs.
+        let mut linux_bw16 = computer(16, Family::Blackwell);
+        linux_bw16.os = "linux";
+        let linux_launch = decide(&linux_bw16, &Flags::default(), &json!({}), &root, &|_| None);
+        assert_eq!(linux_launch.report["applied"]["precision"], "bf16");
+        assert_eq!(variable(&linux_launch, "ACEMUSIC_PARK_ENCODERS"), Some("1"));
+        assert_eq!(
+            variable(&linux_launch, "ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS"),
+            Some("1")
+        );
+        assert_eq!(variable(&linux_launch, "ACEMUSIC_DECODER_HALF"), Some("0"));
+
+        // Non-Blackwell 16 GB and 24 GB+ cards stay untouched.
+        for other in [
+            computer(16, Family::Ada),
+            computer(16, Family::Ampere),
+            computer(24, Family::Blackwell),
+        ] {
+            let launch = decide(&other, &Flags::default(), &json!({}), &root, &|_| None);
+            assert_eq!(variable(&launch, "ACEMUSIC_PARK_ENCODERS"), None);
+            assert_eq!(
+                variable(&launch, "ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS"),
+                None
+            );
+            assert_eq!(variable(&launch, "ACEMUSIC_DECODER_HALF"), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn notes(launch: &Launch) -> Vec<&str> {
