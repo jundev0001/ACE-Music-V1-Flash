@@ -2,6 +2,7 @@
 
 from importlib.util import find_spec
 import inspect
+import os
 
 import torch
 from torch.nn import functional as F
@@ -42,13 +43,87 @@ def load_kernels(device):
     list Transformers checks before dispatching to them. A device without a fused kernel
     (the CPU, Metal) keeps the reference recurrence.
 
-    On MUSA the GDN is additionally capped to a chunk size fla computes correctly
-    (:func:`cap_gdn_chunk_size`).
+    On NVIDIA Blackwell CUDA without the compiled ``causal_conv1d`` extension (or on any
+    CUDA host with ``ACEMUSIC_FLA_CAUSAL_CONV1D=1``), ``flash-linear-attention``'s Triton
+    ``causal_conv1d`` replaces the slow PyTorch depthwise-conv fallback; set
+    ``ACEMUSIC_FLA_CAUSAL_CONV1D=0`` to opt out. On MUSA the GDN is additionally capped to a
+    chunk size fla computes correctly (:func:`cap_gdn_chunk_size`).
     """
     if is_gpu_type(device.type):
+        install_fla_causal_conv1d(device)
         cap_gdn_chunk_size(device)
         return qwen.causal_conv1d_fn, getattr(qwen, "chunk_gated_delta_rule", None) or qwen.torch_chunk_gated_delta_rule
     return None, qwen.torch_chunk_gated_delta_rule
+
+
+_fla_conv_installed = False
+
+
+def _is_blackwell_cuda(device) -> bool:
+    """True on NVIDIA CUDA Blackwell GPUs (sm_10x / sm_12x), excluding ROCm/HIP."""
+    if device.type != "cuda" or getattr(torch.version, "hip", None):
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    return major in (10, 12)
+
+
+def _should_use_fla_causal_conv1d(device) -> bool:
+    """Gate the Triton ``causal_conv1d`` swap to Blackwell CUDA by default, with an env switch.
+
+    ``ACEMUSIC_FLA_CAUSAL_CONV1D=0`` disables the swap everywhere; ``=1`` enables it on any
+    CUDA host without the compiled ``causal_conv1d`` extension.
+    """
+    if device.type != "cuda" or find_spec("causal_conv1d") is not None:
+        return False
+    env = os.environ.get("ACEMUSIC_FLA_CAUSAL_CONV1D")
+    if env is not None:
+        return env == "1"
+    return _is_blackwell_cuda(device)
+
+
+def install_fla_causal_conv1d(device):
+    """Install ``fla``'s Triton ``causal_conv1d`` when gated on and C++ ``causal_conv1d`` is absent."""
+    global _fla_conv_installed
+    if _fla_conv_installed or not _should_use_fla_causal_conv1d(device):
+        return False
+    try:
+        from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
+    except Exception:
+        return False
+    original = qwen.causal_conv1d_fn
+
+    def fla_triton_causal_conv1d(hidden_states, weight, bias=None, activation=None, **kwargs):
+        if not getattr(hidden_states, "is_cuda", False):
+            if original is not None:
+                return original(hidden_states, weight, bias=bias, activation=activation, **kwargs)
+            seq_len = hidden_states.shape[-1]
+            out = F.conv1d(
+                hidden_states.to(weight.dtype),
+                weight=weight.unsqueeze(1),
+                bias=bias,
+                padding=weight.shape[-1] - 1,
+                groups=hidden_states.shape[1],
+            )[..., :seq_len]
+            if activation in ("silu", "swish"):
+                out = F.silu(out)
+            return out.to(hidden_states.dtype)
+        out, _ = fla_causal_conv1d(
+            hidden_states.transpose(1, 2).contiguous(),
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            backend="triton",
+        )
+        return out.transpose(1, 2)
+
+    fla_triton_causal_conv1d.__name__ = "causal_conv1d"
+    fla_triton_causal_conv1d.__module__ = "fla.modules.convolution"
+    qwen.causal_conv1d_fn = fla_triton_causal_conv1d
+    _fla_conv_installed = True
+    return True
 
 
 #: The chunk size fla's GDN computes correctly on Moore Threads GPUs.
