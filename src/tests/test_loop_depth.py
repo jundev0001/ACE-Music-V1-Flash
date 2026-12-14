@@ -52,6 +52,23 @@ class LoopConfiguration(unittest.TestCase):
                 self.assertEqual(loaded["num_target_layers"], 16 + 8 * depth)
                 self.assertTrue((view.path / weights.name).samefile(weights))
             self.assertEqual(draft_config.read_text(), saved)
+            # Re-opening the same depth reuses the exact same path so vLLM's AOT cache hits.
+            again = DraftCheckpoint(checkpoint, drafter, 3)
+            self.addCleanup(again.close)
+            self.assertEqual(again.path, views[2].path)
+            # Stale files from an older drafter layout are removed on reopen.
+            stale = again.path / "obsolete.safetensors"
+            stale.touch()
+            refreshed = DraftCheckpoint(checkpoint, drafter, 3)
+            self.addCleanup(refreshed.close)
+            self.assertFalse(stale.exists())
+            # A read-only drafter directory falls back to a private temporary view.
+            with patch.object(Path, "mkdir", side_effect=PermissionError("read-only")):
+                fallback = DraftCheckpoint(checkpoint, drafter, 3)
+                self.addCleanup(fallback.close)
+                self.assertIsNotNone(fallback.path)
+                self.assertNotEqual(fallback.path, views[2].path)
+                self.assertTrue((fallback.path / weights.name).samefile(weights))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch is not installed")
     def test_joint_boundary_removes_only_parallel_component(self):
