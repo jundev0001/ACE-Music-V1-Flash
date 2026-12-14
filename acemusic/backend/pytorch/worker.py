@@ -174,6 +174,12 @@ def return_cache(dit, decoder, device):
     return Dit(), Decoder()
 
 
+def _configure_allocator():
+    """Opt-in expandable CUDA allocator segments for the audio worker (prevents FP32 decoder slab fragmentation)."""
+    if os.environ.get("ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS") == "1" and not os.environ.get("PYTORCH_ALLOC_CONF"):
+        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+
 def serve(args):
     """Load both models once. Keep model diagnostics off the JSON reply stream."""
     output = sys.stdout
@@ -181,6 +187,7 @@ def serve(args):
     # Loader events and replies are read as UTF-8 whatever the machine's code page is.
     utf8_streams(output, sys.stderr)
     configure("audio/pytorch")
+    _configure_allocator()
     import torch
 
     from .audio_decoder import AceMusicFlashAudioDecoder
