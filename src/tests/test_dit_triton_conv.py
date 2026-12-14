@@ -26,24 +26,29 @@ class TritonCausalConv1dGateTest(unittest.TestCase):
         dit_tower.qwen.causal_conv1d_fn = self._orig_fn
         dit_tower._fla_conv_installed = self._orig_installed
 
-    def _fake_fla(self):
+    def _fake_fla(self, *, legacy=False):
         calls = []
 
         def fake_causal_conv1d(x, *, weight, bias=None, activation=None, backend=None):
             calls.append((x.shape, backend, activation))
             return x, None
 
+        sub = "convolution" if legacy else "causal_conv1d"
+        fake_causal_conv1d.__module__ = f"fla.modules.{sub}"
         fla_mod = types.ModuleType("fla")
         fla_modules = types.ModuleType("fla.modules")
-        fla_conv = types.ModuleType("fla.modules.convolution")
-        fla_conv.causal_conv1d = fake_causal_conv1d
-        fla_modules.convolution = fla_conv
+        fla_sub = types.ModuleType(f"fla.modules.{sub}")
+        fla_sub.causal_conv1d = fake_causal_conv1d
+        setattr(fla_modules, sub, fla_sub)
         fla_mod.modules = fla_modules
-        return {
+        modules = {
             "fla": fla_mod,
             "fla.modules": fla_modules,
-            "fla.modules.convolution": fla_conv,
-        }, calls
+            f"fla.modules.{sub}": fla_sub,
+        }
+        if legacy:
+            modules["fla.modules.causal_conv1d"] = None
+        return modules, calls
 
     def test_non_blackwell_cuda_and_rocm_are_untouched_by_default(self):
         cuda = torch.device("cuda", 0)
@@ -90,7 +95,7 @@ class TritonCausalConv1dGateTest(unittest.TestCase):
             self.assertTrue(dit_tower.install_fla_causal_conv1d(cuda))
             self.assertEqual(
                 dit_tower.kernel_name(dit_tower.qwen.causal_conv1d_fn),
-                "fla.modules.convolution.causal_conv1d",
+                "fla.modules.causal_conv1d.causal_conv1d",
             )
 
         # Reset and verify opt-in on Ada (sm_89).
@@ -133,6 +138,20 @@ class TritonCausalConv1dGateTest(unittest.TestCase):
             actual = dit_tower.qwen.causal_conv1d_fn(x, w, bias=b, activation="silu")
             expected = F.silu(F.conv1d(x, w.unsqueeze(1), b, padding=2, groups=4)[..., :8])
             self.assertTrue(torch.allclose(actual, expected, atol=1e-6))
+
+    def test_legacy_fla_modules_convolution_import_still_works(self):
+        cuda = torch.device("cuda", 0)
+        legacy_modules, _ = self._fake_fla(legacy=True)
+        with (
+            mock.patch.dict(os.environ, {"ACEMUSIC_FLA_CAUSAL_CONV1D": "1"}, clear=False),
+            mock.patch.object(dit_tower, "find_spec", return_value=None),
+            mock.patch.dict(sys.modules, legacy_modules),
+        ):
+            self.assertTrue(dit_tower.install_fla_causal_conv1d(cuda))
+            self.assertEqual(
+                dit_tower.kernel_name(dit_tower.qwen.causal_conv1d_fn),
+                "fla.modules.convolution.causal_conv1d",
+            )
 
 
 if __name__ == "__main__":

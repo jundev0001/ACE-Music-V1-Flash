@@ -90,9 +90,12 @@ def install_fla_causal_conv1d(device):
     if _fla_conv_installed or not _should_use_fla_causal_conv1d(device):
         return False
     try:
-        from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
+        from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
     except Exception:
-        return False
+        try:
+            from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
+        except Exception:
+            return False
     original = qwen.causal_conv1d_fn
 
     def fla_triton_causal_conv1d(hidden_states, weight, bias=None, activation=None, **kwargs):
@@ -120,7 +123,7 @@ def install_fla_causal_conv1d(device):
         return out.transpose(1, 2)
 
     fla_triton_causal_conv1d.__name__ = "causal_conv1d"
-    fla_triton_causal_conv1d.__module__ = "fla.modules.convolution"
+    fla_triton_causal_conv1d.__module__ = getattr(fla_causal_conv1d, "__module__", "fla.modules.causal_conv1d")
     qwen.causal_conv1d_fn = fla_triton_causal_conv1d
     _fla_conv_installed = True
     return True
