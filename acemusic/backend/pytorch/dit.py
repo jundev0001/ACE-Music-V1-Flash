@@ -402,6 +402,7 @@ class AceMusicFlashDiT:
         mask = torch.arange(padded, device=device) < frames
         chunk_mask = mask.long()
         locked = len(reference) - redo
+        window = self.model.prepare_window(source, chunk_mask, codes, prompt, lyric)
 
         def velocity(x0, eps, raw_t):
             """State-pair callback, with the released overlap convention for continuation."""
@@ -410,7 +411,7 @@ class AceMusicFlashDiT:
                 state[:locked] = (1 - raw_t) * reference[:locked] + raw_t * noise[:locked]
             value = torch.where(mask[:, None], state, source)
             time = torch.tensor([raw_t], device=device)
-            return self.forward(value, source, chunk_mask, codes, time, prompt, lyric).float()
+            return self.forward(value, source, chunk_mask, codes, time, prompt, lyric, prepared=window).float()
 
         nfe = steps + int(sampler == "ab3")
         native_sampler = "euler" if sampler in ("euler16", "euler50") else sampler
