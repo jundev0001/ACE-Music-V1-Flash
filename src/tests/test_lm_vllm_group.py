@@ -2,12 +2,14 @@
 own thread. A fake engine stands in for vLLM, so no GPU or model is needed."""
 
 import asyncio
+import os
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
+import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from acemusic.backend.pytorch.lm import MAX_NUM_SEQS, AceMusicFlashLoopLM
+from acemusic.backend.pytorch.lm import MAX_NUM_SEQS, AceMusicFlashLoopLM, _use_inproc_engine
 from acemusic.lm.stages import Cancel, LMStages, Paused
 
 FIRST, LAST, EOS = 1000, 1999, 7
@@ -199,6 +201,119 @@ class ConcurrentRunGroupTest(unittest.TestCase):
         self.assertFalse(seen.is_set())
         self.assertEqual(sorted(v["job"] for e, v in events if e == "result"), [0, 1, 2])
         self.assertEqual(sorted((v["job"], v["seed"]) for e, v in events if e == "delta"), [(0, 1), (1, 2), (2, 3)])
+
+
+class FakeInprocLLMEngine:
+    """Fake synchronous vLLM ``LLMEngine`` driven by ``_InprocEngineLoop``."""
+
+    def __init__(self, tokens=5):
+        self.tokens = tokens
+        self.requests = {}
+        self.peak = 0
+        self.batch_sizes = []
+        self.aborted = []
+        self.params = {}
+
+    def add_request(self, request_id, prompt, sampling):
+        self.params[request_id] = sampling
+        self.requests[request_id] = []
+        self.peak = max(self.peak, len(self.requests))
+
+    def has_unfinished_requests(self):
+        return bool(self.requests)
+
+    def abort_request(self, request_ids):
+        self.aborted.extend(request_ids)
+        for rid in request_ids:
+            self.requests.pop(rid, None)
+
+    def step(self):
+        self.batch_sizes.append(len(self.requests))
+        outputs = []
+        for rid in list(self.requests):
+            ids = self.requests[rid]
+            index = len(ids)
+            seed = self.params[rid]["seed"]
+            ids.append(FIRST + (seed * 10 + index) % (LAST - FIRST))
+            finished = len(ids) >= self.tokens
+            if finished:
+                self.requests.pop(rid, None)
+            outputs.append(Reply(rid, ids, finished))
+        return outputs
+
+
+class InprocVLLMGroupTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = FakeInprocLLMEngine()
+        model = object.__new__(AceMusicFlashLoopLM)
+        model.Sampling = dict
+        model.tokenizer = Tokenizer()
+        model.first, model.last = FIRST, LAST
+        model.context, model.apc, model.split_vocab = 24576, False, False
+        model.loop = None
+        model.llm = None
+        model.holding = Lock()
+        model.paused_seconds = 0.0
+        model._draft_checkpoint = Mock()
+        model.engine = self.engine
+        model.start_inproc_loop()
+        self.model = model
+        self.addCleanup(self.model.close)
+
+    def sample(self, state, seed, cancel=None):
+        cancel = cancel or Cancel(Path("unused"))
+        return self.model.sample(state, seed=seed, limit=100, cancel=cancel, emit=lambda *a, **k: None)
+
+    def test_inproc_is_opt_in_by_default(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ACEMUSIC_VLLM_INPROC", None)
+            os.environ.pop("ACEMUSIC_VLLM_MULTIPROC", None)
+            self.assertFalse(_use_inproc_engine())
+        with patch.dict(os.environ, {"ACEMUSIC_VLLM_INPROC": "1"}, clear=False):
+            os.environ.pop("ACEMUSIC_VLLM_MULTIPROC", None)
+            self.assertTrue(_use_inproc_engine())
+        with patch.dict(os.environ, {"ACEMUSIC_VLLM_INPROC": "1", "ACEMUSIC_VLLM_MULTIPROC": "1"}, clear=False):
+            self.assertFalse(_use_inproc_engine())
+
+    def test_inproc_batches_concurrent_songs_and_preserves_seeds(self):
+        # Hold stepping until all 4 concurrent submissions are registered so the engine
+        # deterministically executes a 4-request batch inside engine.step().
+        self.model.controls.hold.set()
+        states = [music_state() for _ in range(4)]
+        threads = [Thread(target=self.sample, args=(states[i], i + 1)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 5.0
+        while self.engine.peak < 4 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(self.engine.peak, 4)
+        self.assertEqual(self.engine.batch_sizes, [])
+        self.model.controls.hold.clear()
+        for thread in threads:
+            thread.join(timeout=5)
+        self.assertEqual(max(self.engine.batch_sizes), 4)
+        self.assertGreater(self.model.paused_seconds, 0.0)
+        alone = music_state()
+        self.sample(alone, 2)
+        self.assertEqual(alone["ids"], states[1]["ids"])
+
+    def test_inproc_cancel_aborts_with_list_and_leaves_zero_queued_entries(self):
+        self.engine.tokens = 40
+        cancelled = Cancel(Path("unused"))
+
+        def cancel_first(event, **values):
+            if event == "delta":
+                cancelled.set()
+
+        with self.assertRaises(Paused):
+            self.model.sample(music_state(), seed=1, limit=100, cancel=cancelled, emit=cancel_first)
+        # Wait briefly for the async abort command to drain on the inproc thread.
+        for _ in range(50):
+            if self.engine.aborted:
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(self.engine.aborted), 1)
+        self.assertEqual(len(self.model.inproc._queues), 0)
 
 
 if __name__ == "__main__":

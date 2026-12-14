@@ -4,7 +4,7 @@
 //! Order of precedence, per setting: a flag of this launch, an environment variable the
 //! user set, the saved manual choice, the recommendation. A setting nobody chose and no
 //! plan covers stays at the executor's own default.
-use acemusic::hardware::Hardware;
+use acemusic::hardware::{Family, Hardware};
 use acemusic::plan::{self, Plan, Precision, Runtime};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -417,6 +417,20 @@ pub fn decide(
         applied.insert("audio_vram_gib".into(), json!(gib));
     }
     compile_audio(&chosen, environment, &mut launch, &mut applied);
+    let windows_blackwell_16gb = hardware.os == "windows"
+        && recommended.as_ref().is_some_and(|plan| plan.tier == "16 GB")
+        && hardware
+            .gpu()
+            .is_some_and(|gpu| gpu.vendor == "nvidia" && gpu.family == Family::Blackwell);
+    if windows_blackwell_16gb {
+        // Measured on Windows 11 + RTX 5070 Ti (16 GB, sm_120): holding LM steps during
+        // DiT/decoder windows avoids WDDM GPU time-slicing while keeping both models resident,
+        // and vLLM's in-process engine avoids spawning a second EngineCore Python process.
+        if !launch.staged {
+            set("ACEMUSIC_PAUSE_LM", "1".into(), &mut launch);
+        }
+        set("ACEMUSIC_VLLM_INPROC", "1".into(), &mut launch);
+    }
     if cfg!(windows) {
         // The Windows build of vLLM has no FlashInfer sampler, and its logs are UTF-8.
         set("VLLM_USE_FLASHINFER_SAMPLER", "0".into(), &mut launch);
@@ -516,7 +530,7 @@ pub fn summary(report: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acemusic::hardware::{Family, Gpu};
+    use acemusic::hardware::Gpu;
 
     fn computer(gib: u64, family: Family) -> Hardware {
         Hardware {
@@ -1251,6 +1265,64 @@ mod tests {
                 "{}",
                 launch.report["notes"]
             );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_blackwell_16gb_enables_lm_pause_and_inproc_without_affecting_other_gpus() {
+        let root = models(&["lm", "lm-int8", "lm-mxfp8"]);
+        let bw16 = decide(
+            &computer(16, Family::Blackwell),
+            &Flags::default(),
+            &json!({}),
+            &root,
+            &|_| None,
+        );
+        assert_eq!(variable(&bw16, "ACEMUSIC_PAUSE_LM"), Some("1"));
+        assert_eq!(variable(&bw16, "ACEMUSIC_VLLM_INPROC"), Some("1"));
+
+        // Explicit user overrides always win.
+        let overridden = decide(
+            &computer(16, Family::Blackwell),
+            &Flags::default(),
+            &json!({}),
+            &root,
+            &|name| match name {
+                "ACEMUSIC_PAUSE_LM" | "ACEMUSIC_VLLM_INPROC" => Some("0".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(variable(&overridden, "ACEMUSIC_PAUSE_LM"), None);
+        assert_eq!(variable(&overridden, "ACEMUSIC_VLLM_INPROC"), None);
+
+        // Staged mode never runs LM and audio together, so pause_lm is not added.
+        let staged = decide(
+            &computer(16, Family::Blackwell),
+            &Flags {
+                staged: true,
+                ..Flags::default()
+            },
+            &json!({}),
+            &root,
+            &|_| None,
+        );
+        assert_eq!(variable(&staged, "ACEMUSIC_PAUSE_LM"), None);
+        assert_eq!(variable(&staged, "ACEMUSIC_VLLM_INPROC"), Some("1"));
+
+        // Non-Blackwell 16 GB, 24 GB+ Windows cards, and Linux 16 GB Blackwell stay untouched.
+        let mut linux_bw16 = computer(16, Family::Blackwell);
+        linux_bw16.os = "linux";
+        for other in [
+            computer(16, Family::Ada),
+            computer(16, Family::Ampere),
+            computer(24, Family::Blackwell),
+            computer(24, Family::Ada),
+            linux_bw16,
+        ] {
+            let launch = decide(&other, &Flags::default(), &json!({}), &root, &|_| None);
+            assert_eq!(variable(&launch, "ACEMUSIC_PAUSE_LM"), None);
+            assert_eq!(variable(&launch, "ACEMUSIC_VLLM_INPROC"), None);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

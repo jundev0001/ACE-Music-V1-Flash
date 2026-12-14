@@ -220,6 +220,20 @@ class SessionTests(unittest.TestCase):
             expected[:fade] = 1 - np.linspace(0, 1, fade, dtype=np.float32)[:, None]
             self.assertEqual(branch.pcm.read_bytes(), expected.tobytes())
 
+    def test_pause_lm_environment_override(self):
+        cases = (
+            ({"ACEMUSIC_LOW_VRAM": "0"}, False),
+            ({"ACEMUSIC_LOW_VRAM": "1"}, True),
+            ({"ACEMUSIC_LOW_VRAM": "0", "ACEMUSIC_PAUSE_LM": "1"}, True),
+            ({"ACEMUSIC_LOW_VRAM": "1", "ACEMUSIC_PAUSE_LM": "0"}, False),
+        )
+        for env, expected in cases:
+            with TemporaryDirectory() as folder, patch.dict(os.environ, env, clear=False):
+                if "ACEMUSIC_PAUSE_LM" not in env:
+                    os.environ.pop("ACEMUSIC_PAUSE_LM", None)
+                pipeline = Pipeline({}, Path(folder) / "logs")
+                self.assertEqual(pipeline.pause_lm, expected, env)
+
     def test_language_model_pauses_while_any_window_renders_in_low_vram_mode(self):
         for low_vram, closed in ((True, False), (True, True), (False, False)):
             with (

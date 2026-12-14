@@ -63,9 +63,14 @@ class Pipeline:
         # audio models start, for a GPU that cannot hold both. Audio begins after the last
         # music token instead of streaming alongside the language model.
         self.staged = staged
-        # Low-VRAM mode (chosen for small GPUs): hold the language model while a window renders,
-        # so the two workers do not time-slice the GPU. A large GPU runs both at once.
-        self.pause_lm = os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
+        # Low-VRAM mode (chosen for small GPUs) or explicit ACEMUSIC_PAUSE_LM=1: hold the
+        # language model while a window renders, so the two workers do not time-slice the GPU.
+        # A large GPU runs both at once; ACEMUSIC_PAUSE_LM=0 overrides any default.
+        pause_env = os.environ.get("ACEMUSIC_PAUSE_LM")
+        if pause_env is not None:
+            self.pause_lm = pause_env == "1"
+        else:
+            self.pause_lm = os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
         self.workers = {}
         # One audio call at a time: sessions of a group render in their own threads.
         self.audio = Lock()
